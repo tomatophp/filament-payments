@@ -41,7 +41,11 @@ beforeEach(function () {
 
     Http::fake([
         'api.coingecko.com/*' => fn () => Http::response(['nano' => ['usd' => $this->rate, 'eur' => $this->rate]]),
-        'rainstorm.city/*' => fn (Request $request) => $this->node[$request->data()['action'] ?? ''] ?? Http::response(['error' => 'unexpected'], 500),
+        'rainstorm.city/*' => function (Request $request) {
+            $answer = $this->node[$request->data()['action'] ?? ''] ?? Http::response(['error' => 'unexpected'], 500);
+
+            return $answer instanceof Closure ? $answer($request) : $answer;
+        },
     ]);
 });
 
@@ -238,6 +242,50 @@ it('does not let one send settle two payments', function () {
 
     expect((int) $payment->refresh()->status)->toBe(0);
 });
+
+it('reads the history page by page back to the quote window', function () {
+    $payment = processNano($this);
+    $later = (string) (now()->timestamp + 120);
+
+    $this->node = [
+        'receivable' => nanoReceivable([]),
+        'account_history' => fn (Request $request) => ($request->data()['head'] ?? null) === 'P1'
+            ? ['history' => [
+                ['type' => 'state', 'subtype' => 'receive', 'amount' => nanoRaw(), 'link' => 'HHH', 'local_timestamp' => (string) (now()->timestamp + 40)],
+                ['type' => 'state', 'subtype' => 'send', 'amount' => '1', 'link' => 'x', 'local_timestamp' => (string) (now()->timestamp - 7200)],
+            ]]
+            : ['history' => array_fill(0, 100, ['type' => 'state', 'subtype' => 'send', 'amount' => '1', 'link' => 'x', 'local_timestamp' => $later]), 'previous' => 'P1'],
+        'blocks_info' => ['blocks' => ['HHH' => ['confirmed' => 'true', 'local_timestamp' => (string) (now()->timestamp + 30)]]],
+    ];
+
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirect('https://shop.example.test/success');
+
+    Http::assertSent(fn (Request $request) => ($request->data()['action'] ?? null) === 'account_history' && ($request->data()['head'] ?? null) === 'P1');
+});
+
+it('never cancels after a scan that did not reach the whole window', function (array $node) {
+    $payment = processNano($this);
+    $this->node = $node;
+
+    $this->travel(3)->hours();
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirectContains('/pay/'.$payment->trx);
+
+    expect((int) $payment->refresh()->status)->toBe(0);
+})->with([
+    'a full receivable page with no match' => [[
+        'receivable' => nanoReceivable(array_combine(
+            array_map(fn (int $i): string => 'R'.$i, range(1, Nano::RECEIVABLE_COUNT)),
+            array_fill(0, Nano::RECEIVABLE_COUNT, ['amount' => '125000000000200000000000000000001']),
+        )),
+        'account_history' => ['history' => ''],
+    ]],
+    'more history than the page limit' => [[
+        'receivable' => nanoReceivable([]),
+        'account_history' => ['history' => [['type' => 'state', 'subtype' => 'send', 'amount' => '1', 'link' => 'x', 'local_timestamp' => '0']], 'previous' => 'MORE'],
+    ]],
+]);
 
 it('never cancels on an answer that is not the expected shape', function (array $node) {
     $payment = processNano($this);

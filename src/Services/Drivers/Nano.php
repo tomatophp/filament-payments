@@ -36,6 +36,14 @@ class Nano extends Driver
     /** Distinct tags per step, so open quotes for the same price do not collide. */
     public const TAG_SPACE = 999_999;
 
+    /** Sends read in one receivable call; a full page with no match is not a definitive answer. */
+    public const RECEIVABLE_COUNT = 1000;
+
+    /** History entries per page, and the most pages read back towards the quote window. */
+    public const HISTORY_PAGE = 100;
+
+    public const HISTORY_PAGES = 20;
+
     /** A send seen this long before the quote was made still counts (clock skew). */
     public const EARLY_SECONDS = 60;
 
@@ -163,9 +171,24 @@ class Nano extends Driver
 
         // Cancelled only when every quote was looked up and none was paid, after the grace period.
         if ($send === false && now()->timestamp > $latest + self::GRACE_SECONDS) {
-            self::paymentDataUpdate($payment, true);
+            $cancelled = DB::transaction(function () use ($payment): bool {
+                // A check settling the payment at the same moment wins: the row is locked and read again.
+                $locked = Payment::whereKey($payment->getKey())->lockForUpdate()->first();
 
-            return redirect($payment->failed_url);
+                if ($locked === null || (int) $locked->status !== 0) {
+                    return false;
+                }
+
+                self::paymentDataUpdate($locked, true);
+
+                return true;
+            });
+
+            if ($cancelled) {
+                return redirect($payment->failed_url);
+            }
+
+            return (int) $payment->refresh()->status === 1 ? redirect($payment->success_url) : redirect($payment->payUrl());
         }
 
         // Not paid yet (or the node did not answer): back to the payment page.
@@ -193,7 +216,7 @@ class Nano extends Driver
             $receivable = self::rpc($node, [
                 'action' => 'receivable',
                 'account' => $address,
-                'count' => '100',
+                'count' => (string) self::RECEIVABLE_COUNT,
                 'threshold' => $raw,
                 'source' => 'true',
             ]);
@@ -206,17 +229,17 @@ class Nano extends Driver
 
             $sends = array_keys(array_filter($blocks, fn ($block): bool => is_array($block) && ($block['amount'] ?? null) === $raw));
 
+            // A full page may hide the send further down: a match still counts, a miss is not definitive.
+            $complete = count($blocks) < self::RECEIVABLE_COUNT;
+
             try {
-                $entries = self::listField(
-                    self::rpc($node, ['action' => 'account_history', 'account' => $address, 'count' => '100', 'raw' => 'true']),
-                    'history',
-                );
+                $entries = self::historySince($node, $address, $from);
             } catch (Throwable) {
                 $entries = null;
             }
 
-            // Without the history a match can still come from the receivable sends, but a miss is not definitive.
-            $complete = $entries !== null;
+            // Without the whole history back to the window a match still counts, but a miss is not definitive.
+            $complete = $complete && $entries !== null;
 
             foreach ($entries ?? [] as $entry) {
                 $receive = is_array($entry) && (
@@ -255,6 +278,54 @@ class Nano extends Driver
         } catch (Throwable) {
             return null;
         }
+    }
+
+    /**
+     * The account's history, newest first, page by page until an entry older than $from (the earliest
+     * time a matching send may have) or the account's first block. A receive cannot come before its
+     * send, so older entries cannot hold the payment. Null when the node fails, answers in another
+     * shape, or HISTORY_PAGES pages do not reach that far back.
+     *
+     * @return list<mixed>|null
+     */
+    protected static function historySince(string $node, string $address, int $from): ?array
+    {
+        $entries = [];
+        $head = null;
+
+        for ($page = 0; $page < self::HISTORY_PAGES; $page++) {
+            $body = ['action' => 'account_history', 'account' => $address, 'count' => (string) self::HISTORY_PAGE, 'raw' => 'true'];
+
+            if ($head !== null) {
+                $body['head'] = $head;
+            }
+
+            $response = self::rpc($node, $body);
+            $list = self::listField($response, 'history');
+
+            if ($list === null) {
+                return null;
+            }
+
+            $reachedWindowStart = false;
+
+            foreach ($list as $entry) {
+                $entries[] = $entry;
+                $time = is_array($entry) ? (int) ($entry['local_timestamp'] ?? 0) : 0;
+                // A zero time is unknown (an old bootstrapped block), so it never ends the scan.
+                $reachedWindowStart = $reachedWindowStart || ($time > 0 && $time < $from);
+            }
+
+            $previous = $response['previous'] ?? null;
+
+            if ($reachedWindowStart || ! is_string($previous) || $previous === '') {
+                return $entries;
+            }
+
+            $head = $previous;
+        }
+
+        return null;
     }
 
     /**
