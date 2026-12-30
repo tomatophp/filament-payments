@@ -138,19 +138,122 @@ it('completes the payment when a confirmed send of the exact amount is receivabl
 it('completes the payment from the history when the wallet already received it', function () {
     $payment = processNano($this);
 
+    // The wallet received the send long after the quote expired; the send itself was made in time.
     $this->node = [
         'receivable' => nanoReceivable([]),
         'account_history' => ['history' => [
-            ['type' => 'send', 'amount' => nanoRaw(), 'local_timestamp' => (string) (now()->timestamp + 10)],
-            ['type' => 'receive', 'amount' => nanoRaw(), 'local_timestamp' => (string) (now()->timestamp + 20)],
+            ['type' => 'state', 'subtype' => 'send', 'amount' => nanoRaw(), 'link' => 'SENT-BY-US', 'local_timestamp' => (string) (now()->timestamp + 10)],
+            ['type' => 'state', 'subtype' => 'receive', 'amount' => nanoRaw(), 'link' => 'CCC', 'local_timestamp' => (string) (now()->timestamp + 86400)],
         ]],
+        'blocks_info' => ['blocks' => ['CCC' => ['confirmed' => 'true', 'local_timestamp' => (string) (now()->timestamp + 20)]]],
     ];
+
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirect('https://shop.example.test/success');
+
+    expect((int) $payment->refresh()->status)->toBe(1)
+        ->and($payment->method_code)->toBe(Nano::SETTLED_PREFIX.'CCC');
+
+    Http::assertSent(fn (Request $request) => ($request->data()['action'] ?? null) === 'blocks_info' && $request->data()['hashes'] === ['CCC']);
+});
+
+it('does not count a received send made outside the quote window', function () {
+    $payment = processNano($this);
+
+    $this->node = [
+        'receivable' => nanoReceivable([]),
+        'account_history' => ['history' => [
+            ['type' => 'state', 'subtype' => 'receive', 'amount' => nanoRaw(), 'link' => 'OLD', 'local_timestamp' => (string) (now()->timestamp + 20)],
+        ]],
+        'blocks_info' => ['blocks' => ['OLD' => ['confirmed' => 'true', 'local_timestamp' => (string) (now()->timestamp - 3600)]]],
+    ];
+
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirectContains('/pay/'.$payment->trx);
+
+    expect((int) $payment->refresh()->status)->toBe(0);
+});
+
+it('still finds a send made for the previous quote after the quote was renewed', function () {
+    $payment = processNano($this);
+    $sentAt = now()->timestamp + 30;
+
+    $this->rate = 0.5;
+    $this->travel(61)->minutes();
+    livewire(PaymentProcess::class, ['trx' => $payment->trx])->call('process')->assertSee('200.0000000002 XNO');
+
+    expect(Nano::parseQuotes($payment->refresh()->method_code))->toHaveCount(2);
+
+    // The customer had paid the first quote, 125.0000000002 XNO.
+    $this->node = [
+        'account_history' => ['history' => ''],
+        'blocks_info' => ['blocks' => ['DDD' => ['confirmed' => 'true', 'local_timestamp' => (string) $sentAt]]],
+    ];
+    $this->node['receivable'] = nanoReceivable(['DDD' => ['amount' => nanoRaw()]]);
 
     $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
         ->assertRedirect('https://shop.example.test/success');
 
     expect((int) $payment->refresh()->status)->toBe(1);
 });
+
+it('looks for the payment at the address the quote showed, and quotes again after an address change', function () {
+    $payment = processNano($this);
+    $other = 'nano_1111111111111111111111111111111111111111111111111111hifc8npp';
+
+    $this->gateway->update(['gateway_parameters' => ['address' => $other, 'node_url' => '', 'ttl_minutes' => 60]]);
+
+    $this->node = [
+        'receivable' => nanoReceivable(['EEE' => ['amount' => nanoRaw()]]),
+        'account_history' => ['history' => ''],
+        'blocks_info' => ['blocks' => ['EEE' => ['confirmed' => 'true', 'local_timestamp' => (string) (now()->timestamp + 30)]]],
+    ];
+
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirect('https://shop.example.test/success');
+
+    Http::assertSent(fn (Request $request) => ($request->data()['action'] ?? null) === 'receivable' && $request->data()['account'] === nanoAddress());
+
+    // A payment still open when the address changes gets a quote for the new address.
+    $next = processNano($this);
+    $this->gateway->update(['gateway_parameters' => ['address' => nanoAddress(), 'node_url' => '', 'ttl_minutes' => 60]]);
+    livewire(PaymentProcess::class, ['trx' => $next->trx])->call('process')->assertSee(nanoAddress());
+
+    expect(array_column(Nano::parseQuotes($next->refresh()->method_code), 'address'))->toBe([nanoAddress(), $other]);
+});
+
+it('does not let one send settle two payments', function () {
+    $payment = processNano($this);
+    $other = createPayment($this->user);
+    $other->update(['status' => 1, 'method_code' => Nano::SETTLED_PREFIX.'FFF']);
+
+    $this->node = [
+        'receivable' => nanoReceivable(['FFF' => ['amount' => nanoRaw()]]),
+        'account_history' => ['history' => ''],
+        'blocks_info' => ['blocks' => ['FFF' => ['confirmed' => 'true', 'local_timestamp' => (string) (now()->timestamp + 30)]]],
+    ];
+
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirectContains('/pay/'.$payment->trx);
+
+    expect((int) $payment->refresh()->status)->toBe(0);
+});
+
+it('never cancels on an answer that is not the expected shape', function (array $node) {
+    $payment = processNano($this);
+    $this->node = $node;
+
+    $this->travel(3)->hours();
+    $this->get(route('payments.callback', 'Nano').'?session='.$payment->trx)
+        ->assertRedirectContains('/pay/'.$payment->trx);
+
+    expect((int) $payment->refresh()->status)->toBe(0);
+})->with([
+    'answers without the fields' => [['receivable' => ['ok' => 'true'], 'account_history' => ['ok' => 'true']]],
+    'receivable error' => [['receivable' => ['error' => 'unavailable'], 'account_history' => ['history' => '']]],
+    'history error' => [['receivable' => nanoReceivable([]), 'account_history' => ['error' => 'unavailable']]],
+    'blocks_info error' => [['receivable' => nanoReceivable(['GGG' => ['amount' => nanoRaw()]]), 'account_history' => ['history' => ''], 'blocks_info' => ['error' => 'unavailable']]],
+]);
 
 it('keeps waiting for a different amount, an unconfirmed send or one sent before the quote', function (array $block) {
     $payment = processNano($this);

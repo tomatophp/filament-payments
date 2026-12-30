@@ -6,6 +6,7 @@ use Illuminate\Foundation\Application;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Redirector;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Throwable;
 use TomatoPHP\FilamentPayments\Models\Payment;
@@ -19,7 +20,8 @@ use TomatoPHP\FilamentPayments\Services\Contracts\PaymentGateway;
  *
  * Every payment gets its own exact amount: the price is converted at the CoinGecko rate, rounded
  * up to 0.0001 XNO, and a tag below that step (taken from the payment id) is added. The callback
- * then looks for a confirmed receive of exactly that amount inside the quote's time window.
+ * then looks for a confirmed send of exactly that amount to the quoted address, made inside the
+ * quote's time window, and records its hash so one send settles one payment.
  * Amounts are kept in units of 10^20 raw (1 XNO = 10^30 raw), which fit in a PHP integer.
  */
 class Nano extends Driver
@@ -40,6 +42,12 @@ class Nano extends Driver
     /** A send seen this long after the quote expired still counts, and the payment is cancelled only after it. */
     public const GRACE_SECONDS = 600;
 
+    /** Quotes kept per payment: the current one and the one before it (two fit in method_code). */
+    public const KEPT_QUOTES = 2;
+
+    /** method_code of a settled payment: this prefix and the hash of the send that paid it. */
+    public const SETTLED_PREFIX = 'nano-send:';
+
     public const ADDRESS_PATTERN = '/^nano_[13][13456789abcdefghijkmnopqrstuwxyz]{59}$/';
 
     public static function process(Payment $payment): false|string
@@ -51,10 +59,13 @@ class Nano extends Driver
             return json_encode(['error' => true, 'message' => 'Nano address is not set or is not a valid nano_ address']);
         }
 
-        $quote = self::parseQuote($payment->method_code);
+        $quotes = self::parseQuotes($payment->method_code);
+        $quote = $quotes[0] ?? null;
 
-        // Reopening the page shows the same quote until it expires, so a payment already sent still matches.
-        if ($quote === null || $quote['expires'] <= now()->timestamp) {
+        // Reopening the page shows the same quote until it expires, so a payment already sent still
+        // matches. A new quote is made once it has expired or the gateway address has changed; the
+        // previous quote is kept, with the address it showed, so a send made for it is still found.
+        if ($quote === null || $quote['expires'] <= now()->timestamp || $quote['address'] !== $address) {
             $price = self::price((string) $payment->method_currency);
 
             if ($price === null) {
@@ -66,10 +77,12 @@ class Nano extends Driver
                 'units' => self::quoteUnits((float) $payment->amount + (float) $payment->charge, $price, (int) $payment->id),
                 'created' => $created,
                 'expires' => $created + self::ttlMinutes($parameters) * 60,
+                'address' => $address,
             ];
+            $quotes = array_slice([$quote, ...$quotes], 0, self::KEPT_QUOTES);
         }
 
-        $code = $quote['units'].':'.$quote['created'].':'.$quote['expires'];
+        $code = self::formatQuotes($quotes);
         $payment->method_code = $code;
         $payment->save();
 
@@ -90,25 +103,66 @@ class Nano extends Driver
     public static function verify(Request $request): Application|RedirectResponse|Redirector
     {
         $payment = Payment::where('trx', $request->input('session'))->where('status', 0)->firstOrFail();
-        $quote = self::parseQuote($payment->method_code);
+        $quotes = self::parseQuotes($payment->method_code);
 
-        abort_if($quote === null, 404);
+        abort_if($quotes === [], 404);
 
         $parameters = $payment->gateway?->gateway_parameters
             ?? PaymentGatewayModel::where('alias', 'Nano')->orderBy('id', 'desc')->firstOrFail()->gateway_parameters;
-        $address = self::address($parameters ?? []);
+        $node = self::node($parameters);
+        $current = self::address($parameters ?? []);
+        $taken = fn (string $hash): bool => Payment::where('method_code', self::SETTLED_PREFIX.$hash)->exists();
 
-        abort_if($address === null, 404);
+        $send = false;
 
-        $received = self::received(self::node($parameters), $address, $quote);
+        foreach ($quotes as $quote) {
+            $address = $quote['address'] ?? $current;
 
-        if ($received === true) {
-            self::paymentDataUpdate($payment);
+            if ($address === null) {
+                $send = null;
 
-            return redirect($payment->success_url);
+                continue;
+            }
+
+            $found = self::received($node, $address, $quote, $taken);
+
+            if (is_string($found)) {
+                $send = $found;
+
+                break;
+            }
+
+            if ($found === null) {
+                $send = null;
+            }
         }
 
-        if ($received === false && now()->timestamp > $quote['expires'] + self::GRACE_SECONDS) {
+        if (is_string($send)) {
+            $settled = DB::transaction(function () use ($payment, $send, $taken): bool {
+                // Two checks running at once must not both deposit: the row is locked and read again.
+                $locked = Payment::whereKey($payment->getKey())->lockForUpdate()->first();
+
+                if ($locked === null || (int) $locked->status !== 0 || $taken($send)) {
+                    return false;
+                }
+
+                $locked->method_code = self::SETTLED_PREFIX.$send;
+                self::paymentDataUpdate($locked);
+
+                return true;
+            });
+
+            if ($settled || (int) $payment->refresh()->status === 1) {
+                return redirect($payment->success_url);
+            }
+
+            return redirect($payment->payUrl());
+        }
+
+        $latest = max(array_column($quotes, 'expires'));
+
+        // Cancelled only when every quote was looked up and none was paid, after the grace period.
+        if ($send === false && now()->timestamp > $latest + self::GRACE_SECONDS) {
             self::paymentDataUpdate($payment, true);
 
             return redirect($payment->failed_url);
@@ -119,18 +173,21 @@ class Nano extends Driver
     }
 
     /**
-     * Whether a confirmed receive of exactly the quoted amount reached the address inside the quote's
-     * window: first among sends not yet received, then in the account history (wallets that receive
-     * automatically). Null when the node could not be asked.
+     * The hash of a confirmed send of exactly the quoted amount to the address, made inside the
+     * quote's window: first among sends not yet received, then among sends the account has already
+     * received (wallets that receive automatically). In both cases the window is checked against the
+     * send block's own time. A send that already settled another payment ($taken) is skipped.
+     * False when there is none; null when the node could not be asked or gave an answer that is not
+     * the expected shape, so an outage is never read as "not paid".
      *
-     * @param  array{units: int, created: int, expires: int}  $quote
+     * @param  array{units: int, created: int, expires: int, address?: ?string}  $quote
+     * @param  (callable(string): bool)|null  $taken
      */
-    public static function received(string $node, string $address, array $quote): ?bool
+    public static function received(string $node, string $address, array $quote, ?callable $taken = null): string|false|null
     {
         $raw = self::raw($quote['units']);
         $from = $quote['created'] - self::EARLY_SECONDS;
         $until = $quote['expires'] + self::GRACE_SECONDS;
-        $inWindow = fn ($timestamp): bool => (int) $timestamp >= $from && (int) $timestamp <= $until;
 
         try {
             $receivable = self::rpc($node, [
@@ -141,39 +198,87 @@ class Nano extends Driver
                 'source' => 'true',
             ]);
 
-            if (isset($receivable['error']) && $receivable['error'] !== 'Account not found') {
+            $blocks = self::listField($receivable, 'blocks');
+
+            if ($blocks === null) {
                 return null;
             }
 
-            $blocks = is_array($receivable['blocks'] ?? null) ? $receivable['blocks'] : [];
-            $hashes = array_keys(array_filter($blocks, fn ($block): bool => is_array($block) && ($block['amount'] ?? null) === $raw));
+            $sends = array_keys(array_filter($blocks, fn ($block): bool => is_array($block) && ($block['amount'] ?? null) === $raw));
 
-            if ($hashes !== []) {
-                $info = self::rpc($node, ['action' => 'blocks_info', 'hashes' => $hashes, 'json_block' => 'true']);
+            try {
+                $entries = self::listField(
+                    self::rpc($node, ['action' => 'account_history', 'account' => $address, 'count' => '100', 'raw' => 'true']),
+                    'history',
+                );
+            } catch (Throwable) {
+                $entries = null;
+            }
 
-                foreach (($info['blocks'] ?? []) as $block) {
-                    if (($block['confirmed'] ?? null) === 'true' && $inWindow($block['local_timestamp'] ?? 0)) {
-                        return true;
-                    }
+            // Without the history a match can still come from the receivable sends, but a miss is not definitive.
+            $complete = $entries !== null;
+
+            foreach ($entries ?? [] as $entry) {
+                $receive = is_array($entry) && (
+                    in_array($entry['type'] ?? null, ['receive', 'open'], true)
+                    || (($entry['type'] ?? null) === 'state' && in_array($entry['subtype'] ?? null, ['receive', 'open'], true))
+                );
+                $source = $receive ? ($entry['link'] ?? $entry['source'] ?? null) : null;
+
+                if (($entry['amount'] ?? null) === $raw && is_string($source) && $source !== '') {
+                    $sends[] = $source;
                 }
             }
 
-            $history = self::rpc($node, ['action' => 'account_history', 'account' => $address, 'count' => '100']);
+            $sends = array_values(array_unique(array_filter($sends, fn ($hash): bool => is_string($hash) && $hash !== '' && ! ($taken && $taken($hash)))));
 
-            if (isset($history['error'])) {
-                return $history['error'] === 'Account not found' ? false : null;
+            if ($sends === []) {
+                return $complete ? false : null;
             }
 
-            foreach ((is_array($history['history'] ?? null) ? $history['history'] : []) as $entry) {
-                if (($entry['type'] ?? null) === 'receive' && ($entry['amount'] ?? null) === $raw && $inWindow($entry['local_timestamp'] ?? 0)) {
-                    return true;
+            $info = self::rpc($node, ['action' => 'blocks_info', 'hashes' => $sends, 'json_block' => 'true']);
+
+            if (isset($info['error']) || ! is_array($info['blocks'] ?? null)) {
+                return null;
+            }
+
+            foreach ($sends as $hash) {
+                $block = $info['blocks'][$hash] ?? null;
+                $time = is_array($block) ? (int) ($block['local_timestamp'] ?? 0) : 0;
+
+                if (is_array($block) && ($block['confirmed'] ?? null) === 'true' && $time >= $from && $time <= $until) {
+                    return $hash;
                 }
             }
 
-            return false;
+            return $complete ? false : null;
         } catch (Throwable) {
             return null;
         }
+    }
+
+    /**
+     * A node list field: the list, an empty list for an account the node has never seen, or null
+     * for an error or an answer without the field. An empty list arrives as "".
+     *
+     * @param  array<string, mixed>  $response
+     * @return array<mixed>|null
+     */
+    protected static function listField(array $response, string $field): ?array
+    {
+        if (isset($response['error'])) {
+            return $response['error'] === 'Account not found' ? [] : null;
+        }
+
+        if (! array_key_exists($field, $response)) {
+            return null;
+        }
+
+        return match (true) {
+            is_array($response[$field]) => $response[$field],
+            $response[$field] === '' => [],
+            default => null,
+        };
     }
 
     /**
@@ -197,15 +302,35 @@ class Nano extends Driver
     }
 
     /**
-     * @return array{units: int, created: int, expires: int}|null
+     * The quotes kept in method_code, newest first: "units:created:expires:address", separated by ";".
+     * A quote written before the address was kept has no address and is checked against the current one.
+     *
+     * @return list<array{units: int, created: int, expires: int, address: ?string}>
      */
-    public static function parseQuote(?string $code): ?array
+    public static function parseQuotes(?string $code): array
     {
-        if ($code === null || ! preg_match('/^(\d{1,18}):(\d{1,12}):(\d{1,12})$/', $code, $parts)) {
-            return null;
+        $quotes = [];
+
+        foreach (explode(';', (string) $code) as $part) {
+            if (! preg_match('/^(\d{1,18}):(\d{1,12}):(\d{1,12})(?::(nano_[13][13456789abcdefghijkmnopqrstuwxyz]{59}))?$/', $part, $m)) {
+                return [];
+            }
+
+            $quotes[] = ['units' => (int) $m[1], 'created' => (int) $m[2], 'expires' => (int) $m[3], 'address' => ($m[4] ?? '') ?: null];
         }
 
-        return ['units' => (int) $parts[1], 'created' => (int) $parts[2], 'expires' => (int) $parts[3]];
+        return $quotes;
+    }
+
+    /**
+     * @param  list<array{units: int, created: int, expires: int, address: ?string}>  $quotes
+     */
+    public static function formatQuotes(array $quotes): string
+    {
+        return implode(';', array_map(
+            fn (array $quote): string => $quote['units'].':'.$quote['created'].':'.$quote['expires'].($quote['address'] ? ':'.$quote['address'] : ''),
+            $quotes,
+        ));
     }
 
     public static function price(string $currency): ?float
