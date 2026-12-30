@@ -21,7 +21,7 @@ it('seeds every configured driver as a gateway when the page opens', function ()
 
     // Fawery, Moyaser, Payfort and Paytabs are placeholders without an integration yet.
     expect(PaymentGatewayModel::query()->pluck('alias')->sort()->values()->all())
-        ->toBe(['Cryptomus', 'Paymob', 'Paypal', 'Plisio', 'StripeV3', 'Tap']);
+        ->toBe(['Cryptomus', 'Nano', 'Paymob', 'Paypal', 'Plisio', 'StripeV3', 'Tap']);
 });
 
 it('lists payment gateways', function () {

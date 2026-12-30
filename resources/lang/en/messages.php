@@ -138,5 +138,14 @@ return [
         'team_not_found' => 'Team not found',
         'payment_not_found' => 'Payment not found',
         'driver_not_exists' => 'Payment Driver not exists',
+        'nano' => [
+            'title' => 'Pay with Nano (XNO)',
+            'instructions' => 'Send exactly this amount to the address below from any Nano wallet. The exact amount is how your payment is found, so do not round it.',
+            'exact_amount' => 'Exact amount',
+            'address' => 'Nano address',
+            'expires' => 'This quote is valid until :time.',
+            'open_wallet' => 'Open in wallet',
+            'check_payment' => 'I have paid, check now',
+        ],
     ],
 ];

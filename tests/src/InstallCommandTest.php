@@ -23,5 +23,5 @@ it('runs the install command', function () {
 
     // Fawery, Moyaser, Payfort and Paytabs are placeholders without an integration yet.
     expect(PaymentGateway::query()->pluck('alias')->sort()->values()->all())
-        ->toBe(['Cryptomus', 'Paymob', 'Paypal', 'Plisio', 'StripeV3', 'Tap']);
+        ->toBe(['Cryptomus', 'Nano', 'Paymob', 'Paypal', 'Plisio', 'StripeV3', 'Tap']);
 });

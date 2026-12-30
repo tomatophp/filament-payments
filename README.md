@@ -39,6 +39,7 @@ Manage your payments inside FilamentPHP app with multi payment gateway integrati
 - [x] Tap Integration
 - [x] Myfatoorah Integration
 - [x] Creptomus Integration
+- [x] Nano (XNO) Integration
 - [ ] Paddle Integration
 - [ ] Lemon Squeezy Integration
 - [ ] Binance Integration
@@ -270,6 +271,12 @@ public static function secretKeys(): array
 ```
 
 If you rotate `APP_KEY`, re-enter your gateway keys.
+
+## Nano (XNO)
+
+The Nano gateway takes payments straight to your own `nano_` address, with no provider account, API key or webhook. It is seeded switched off: set `address` in the gateway settings, then enable it. `node_url` defaults to a public node (`https://rainstorm.city/api`) and can point at your own; `ttl_minutes` is how long a quote stays valid (default 60).
+
+On the payment page the customer sees the exact XNO amount (the price at the CoinGecko rate, rounded up to 0.0001 XNO, plus a small per-payment tag so every open payment has its own amount), your address and a `nano:` link for their wallet. "I have paid, check now" calls the gateway callback, which looks on the node for a confirmed send of exactly that amount made while the quote was valid. Found: the payment completes. Not yet: the customer goes back to the payment page, and choosing Nano again shows the same quote until it expires. Ten minutes after it expires an unpaid payment is cancelled.
 
 ## Publish Assets
 
