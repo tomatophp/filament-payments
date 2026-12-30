@@ -3,6 +3,7 @@
 use TomatoPHP\FilamentPayments\Services\Drivers\Cryptomus;
 use TomatoPHP\FilamentPayments\Services\Drivers\Fawery;
 use TomatoPHP\FilamentPayments\Services\Drivers\Moyaser;
+use TomatoPHP\FilamentPayments\Services\Drivers\Nano;
 use TomatoPHP\FilamentPayments\Services\Drivers\Payfort;
 use TomatoPHP\FilamentPayments\Services\Drivers\Paymob;
 use TomatoPHP\FilamentPayments\Services\Drivers\Paypal;
@@ -16,6 +17,7 @@ return [
         Cryptomus::class,
         Fawery::class,
         Moyaser::class,
+        Nano::class,
         Payfort::class,
         Paymob::class,
         Paypal::class,

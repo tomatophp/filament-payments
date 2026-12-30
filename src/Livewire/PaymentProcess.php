@@ -218,6 +218,7 @@ class PaymentProcess extends Component implements HasActions, HasForms
                 ->with([
                     'payment' => $this->payment,
                     'data' => $this->data,
+                    'response' => $this->response,
                 ]);
         }
 
